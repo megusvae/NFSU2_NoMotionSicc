@@ -1,0 +1,32 @@
+name: Build NFSU2 Drift Camera ASI
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target NFSU2_DriftCamera_ASI
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NFSU2_DriftCamera_ASI
+          path: |
+            build/Release/NFSU2_DriftCamera.asi
+            build/Release/NFSU2_DriftCamera.pdb
