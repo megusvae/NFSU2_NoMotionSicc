@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <safetyhook.hpp>
 
@@ -80,7 +81,7 @@ bool ReadEnabledSetting() {
         if (key == "ForceDriftCamera") {
             const auto lastValue = line.find_last_not_of(" \t\r\n");
             const auto valueLength = (lastValue == std::string::npos) ? line.size() - valueBegin : lastValue - valueBegin + 1;
-            std::string_view value(line.data() + valueBegin, valueLength);
+            const std::string_view value(line.data() + valueBegin, valueLength);
             return value == "1" || value == "true" || value == "TRUE" || value == "yes";
         }
     }
@@ -168,13 +169,14 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
         return 0;
     }
 
-    const auto hookResult = safetyhook::create_mid(signature + kHookOffset, &DriftCameraMidHook);
+    // SafetyHook's easy API returns a MidHook object directly (not an expected/pointer).
+    auto hookResult = safetyhook::create_mid(signature + kHookOffset, &DriftCameraMidHook);
     if (!hookResult) {
         Log(L"SafetyHook failed to install the mid-hook.");
         return 0;
     }
 
-    g_driftCameraHook = std::move(*hookResult);
+    g_driftCameraHook = std::move(hookResult);
     Log(g_forceDriftCamera ? L"Drift camera override enabled." : L"Hook installed; override disabled by config.");
     return 0;
 }
