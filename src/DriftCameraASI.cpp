@@ -6,18 +6,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
-#include <string>
-#include <string_view>
 #include <utility>
 
 #include <safetyhook.hpp>
 
 namespace {
 
-// Exact upstream signature for the three stack-local zeros in CubicCameraMover::Update.
-// This signature is intentionally exact: if the target executable differs, refuse to hook.
 constexpr std::array<std::uint8_t, 36> kDriftCameraSignature{
     0xC7, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xC7, 0x84, 0x24, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -27,66 +22,8 @@ constexpr std::array<std::uint8_t, 36> kDriftCameraSignature{
 constexpr std::size_t kHookOffset = 33;
 
 HMODULE g_module = nullptr;
-bool g_forceDriftCamera = true;
 safetyhook::MidHook g_driftCameraHook{};
 std::once_flag g_initOnce;
-
-void Log(const wchar_t* message) {
-    OutputDebugStringW(L"[NFSU2 Drift Camera] ");
-    OutputDebugStringW(message);
-    OutputDebugStringW(L"\n");
-}
-
-std::filesystem::path PluginDirectory() {
-    if (g_module == nullptr) {
-        return {};
-    }
-
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(g_module, path.data(), static_cast<DWORD>(path.size()));
-    if (length == 0 || length >= path.size()) {
-        return {};
-    }
-    path.resize(length);
-    return std::filesystem::path(path).parent_path();
-}
-
-bool ReadEnabledSetting() {
-    const auto configPath = PluginDirectory() / L"NFSU2_DriftCamera.ini";
-    std::ifstream input(configPath);
-    if (!input) {
-        return true;
-    }
-
-    std::string line;
-    while (std::getline(input, line)) {
-        const auto first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos || line[first] == '#' || line[first] == ';' || line[first] == '[') {
-            continue;
-        }
-
-        const auto equals = line.find('=', first);
-        if (equals == std::string::npos) {
-            continue;
-        }
-
-        const auto keyBegin = line.find_first_not_of(" \t", first);
-        const auto keyEnd = line.find_last_not_of(" \t", equals - 1);
-        const auto valueBegin = line.find_first_not_of(" \t", equals + 1);
-        if (keyBegin == std::string::npos || keyEnd == std::string::npos || valueBegin == std::string::npos) {
-            continue;
-        }
-
-        std::string_view key(line.data() + keyBegin, keyEnd - keyBegin + 1);
-        if (key == "ForceDriftCamera") {
-            const auto lastValue = line.find_last_not_of(" \t\r\n");
-            const auto valueLength = (lastValue == std::string::npos) ? line.size() - valueBegin : lastValue - valueBegin + 1;
-            const std::string_view value(line.data() + valueBegin, valueLength);
-            return value == "1" || value == "true" || value == "TRUE" || value == "yes";
-        }
-    }
-    return true;
-}
 
 bool IsX86Executable(HMODULE module, const IMAGE_NT_HEADERS32*& ntHeaders) {
     const auto* base = reinterpret_cast<const std::uint8_t*>(module);
@@ -104,7 +41,6 @@ bool IsX86Executable(HMODULE module, const IMAGE_NT_HEADERS32*& ntHeaders) {
 std::uint8_t* FindUniqueSignature(HMODULE module) {
     const IMAGE_NT_HEADERS32* nt = nullptr;
     if (!IsX86Executable(module, nt)) {
-        Log(L"speed2.exe is not a valid 32-bit PE image; no hook installed.");
         return nullptr;
     }
 
@@ -130,25 +66,16 @@ std::uint8_t* FindUniqueSignature(HMODULE module) {
             if (std::equal(kDriftCameraSignature.begin(), kDriftCameraSignature.end(), begin + offset)) {
                 match = const_cast<std::uint8_t*>(begin + offset);
                 if (++matchCount > 1) {
-                    Log(L"Camera signature matched more than once; refusing to install hook.");
                     return nullptr;
                 }
             }
         }
     }
 
-    if (matchCount != 1) {
-        Log(L"Expected camera signature was not found exactly once; no hook installed.");
-        return nullptr;
-    }
-    return match;
+    return matchCount == 1 ? match : nullptr;
 }
 
 void DriftCameraMidHook(SafetyHookContext& regs) {
-    if (!g_forceDriftCamera) {
-        return;
-    }
-
     auto* offsets = reinterpret_cast<float*>(regs.esp + 0x100);
     offsets[0] = 0.0f;
     offsets[1] = 0.0f;
@@ -156,11 +83,8 @@ void DriftCameraMidHook(SafetyHookContext& regs) {
 }
 
 DWORD WINAPI InitializeOnWorkerThread(void*) {
-    g_forceDriftCamera = ReadEnabledSetting();
-
     HMODULE game = GetModuleHandleW(L"speed2.exe");
     if (game == nullptr) {
-        Log(L"speed2.exe not found; no hook installed.");
         return 0;
     }
 
@@ -169,15 +93,12 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
         return 0;
     }
 
-    // SafetyHook's easy API returns a MidHook object directly (not an expected/pointer).
     auto hookResult = safetyhook::create_mid(signature + kHookOffset, &DriftCameraMidHook);
     if (!hookResult) {
-        Log(L"SafetyHook failed to install the mid-hook.");
         return 0;
     }
 
     g_driftCameraHook = std::move(hookResult);
-    Log(g_forceDriftCamera ? L"Drift camera override enabled." : L"Hook installed; override disabled by config.");
     return 0;
 }
 
@@ -202,5 +123,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(module);
         InitializeOnce();
     }
+
+    if (reason == DLL_PROCESS_DETACH) {
+        g_driftCameraHook = {};
+    }
+
     return TRUE;
 }
