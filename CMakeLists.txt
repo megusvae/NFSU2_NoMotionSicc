@@ -1,33 +1,36 @@
-cmake_minimum_required(VERSION 3.20)
-project(NFSU2_DriftCamera_ASI LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.28)
+project(NFSU2_DriftCamera_ASI LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(FetchContent)
+set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "Fetch Zydis for SafetyHook" FORCE)
+set(SAFETYHOOK_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_BUILD_TEST OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_AMALGAMATE OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
-    minhook
-    GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
-    GIT_TAG v1.3.3
+    safetyhook
+    GIT_REPOSITORY https://github.com/cursey/safetyhook.git
+    GIT_TAG f44cc070a8340f2f26649553c49533475417304d
+    GIT_SHALLOW FALSE
 )
-
-FetchContent_MakeAvailable(minhook)
+FetchContent_MakeAvailable(safetyhook)
 
 add_library(NFSU2_DriftCamera_ASI SHARED src/DriftCameraASI.cpp)
-
-target_include_directories(NFSU2_DriftCamera_ASI PRIVATE
-    ${minhook_SOURCE_DIR}/include
-)
-
-target_link_libraries(NFSU2_DriftCamera_ASI PRIVATE minhook)
+target_link_libraries(NFSU2_DriftCamera_ASI PRIVATE safetyhook::safetyhook)
+target_compile_definitions(NFSU2_DriftCamera_ASI PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(NFSU2_DriftCamera_ASI PRIVATE /W4 /permissive-)
 
 set_target_properties(NFSU2_DriftCamera_ASI PROPERTIES
     PREFIX ""
     OUTPUT_NAME "NFSU2_DriftCamera"
+    SUFFIX ".asi"
 )
 
-if(MSVC)
-    target_compile_definitions(NFSU2_DriftCamera_ASI PRIVATE _CRT_SECURE_NO_WARNINGS)
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(FATAL_ERROR "NFSU2_DriftCamera_ASI must be built for 32-bit x86. Configure with -A Win32.")
 endif()
