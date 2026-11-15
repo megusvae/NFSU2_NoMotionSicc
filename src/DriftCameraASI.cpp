@@ -1,11 +1,13 @@
 #include <windows.h>
 #include <winnt.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -26,6 +28,7 @@ constexpr std::size_t kHookOffset = 33;
 HMODULE g_module = nullptr;
 bool g_forceDriftCamera = true;
 safetyhook::MidHook g_driftCameraHook{};
+std::once_flag g_initOnce;
 
 void Log(const wchar_t* message) {
     OutputDebugStringW(L"[NFSU2 Drift Camera] ");
@@ -34,6 +37,10 @@ void Log(const wchar_t* message) {
 }
 
 std::filesystem::path PluginDirectory() {
+    if (g_module == nullptr) {
+        return {};
+    }
+
     std::wstring path(32768, L'\0');
     const DWORD length = GetModuleFileNameW(g_module, path.data(), static_cast<DWORD>(path.size()));
     if (length == 0 || length >= path.size()) {
@@ -47,7 +54,7 @@ bool ReadEnabledSetting() {
     const auto configPath = PluginDirectory() / L"NFSU2_DriftCamera.ini";
     std::ifstream input(configPath);
     if (!input) {
-        return true; // Default: on, matching the user's requested behavior.
+        return true;
     }
 
     std::string line;
@@ -56,21 +63,24 @@ bool ReadEnabledSetting() {
         if (first == std::string::npos || line[first] == '#' || line[first] == ';' || line[first] == '[') {
             continue;
         }
+
         const auto equals = line.find('=', first);
         if (equals == std::string::npos) {
             continue;
         }
 
-        auto keyBegin = line.find_first_not_of(" \t", first);
-        auto keyEnd = line.find_last_not_of(" \t", equals - 1);
-        auto valueBegin = line.find_first_not_of(" \t", equals + 1);
+        const auto keyBegin = line.find_first_not_of(" \t", first);
+        const auto keyEnd = line.find_last_not_of(" \t", equals - 1);
+        const auto valueBegin = line.find_first_not_of(" \t", equals + 1);
         if (keyBegin == std::string::npos || keyEnd == std::string::npos || valueBegin == std::string::npos) {
             continue;
         }
 
         std::string_view key(line.data() + keyBegin, keyEnd - keyBegin + 1);
         if (key == "ForceDriftCamera") {
-            const std::string_view value(line.data() + valueBegin, line.find_last_not_of(" \t\r\n") - valueBegin + 1);
+            const auto lastValue = line.find_last_not_of(" \t\r\n");
+            const auto valueLength = (lastValue == std::string::npos) ? line.size() - valueBegin : lastValue - valueBegin + 1;
+            std::string_view value(line.data() + valueBegin, valueLength);
             return value == "1" || value == "true" || value == "TRUE" || value == "yes";
         }
     }
@@ -106,6 +116,7 @@ std::uint8_t* FindUniqueSignature(HMODULE module) {
         if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
             continue;
         }
+
         const std::size_t sectionSize = section->Misc.VirtualSize != 0
             ? section->Misc.VirtualSize
             : section->SizeOfRawData;
@@ -137,7 +148,6 @@ void DriftCameraMidHook(SafetyHookContext& regs) {
         return;
     }
 
-    // At the upstream hook point, esp+0x100 is the three-float camera pullback data.
     auto* offsets = reinterpret_cast<float*>(regs.esp + 0x100);
     offsets[0] = 0.0f;
     offsets[1] = 0.0f;
@@ -158,38 +168,37 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
         return 0;
     }
 
-    // The upstream Fusion Fix installs its MidHook at signature + 33, the instruction
-    // after the three assignments. SafetyHook restores/resumes the displaced instruction stream.
-    const auto result = safetyhook::create_mid(signature + kHookOffset, &DriftCameraMidHook);
-    if (!result) {
+    const auto hookResult = safetyhook::create_mid(signature + kHookOffset, &DriftCameraMidHook);
+    if (!hookResult) {
         Log(L"SafetyHook failed to install the mid-hook.");
         return 0;
     }
 
-    g_driftCameraHook = std::move(result);
+    g_driftCameraHook = std::move(*hookResult);
     Log(g_forceDriftCamera ? L"Drift camera override enabled." : L"Hook installed; override disabled by config.");
     return 0;
+}
+
+void InitializeOnce() {
+    std::call_once(g_initOnce, []() {
+        HANDLE thread = CreateThread(nullptr, 0, InitializeOnWorkerThread, nullptr, 0, nullptr);
+        if (thread != nullptr) {
+            CloseHandle(thread);
+        }
+    });
 }
 
 } // namespace
 
 extern "C" __declspec(dllexport) void InitializeASI() {
-    // Supports ASI loaders that invoke InitializeASI. DllMain also queues initialization
-    // for loaders that only load the plugin as a normal DLL.
-    HANDLE thread = CreateThread(nullptr, 0, InitializeOnWorkerThread, nullptr, 0, nullptr);
-    if (thread != nullptr) {
-        CloseHandle(thread);
-    }
+    InitializeOnce();
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = module;
         DisableThreadLibraryCalls(module);
-        HANDLE thread = CreateThread(nullptr, 0, InitializeOnWorkerThread, nullptr, 0, nullptr);
-        if (thread != nullptr) {
-            CloseHandle(thread);
-        }
+        InitializeOnce();
     }
     return TRUE;
 }
