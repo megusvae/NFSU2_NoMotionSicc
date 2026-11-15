@@ -1,178 +1,195 @@
 #include <windows.h>
-#include <stdint.h>
-#include <vector>
-#include <string>
-#include <fstream>
-#include <algorithm>
+#include <winnt.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
 
-#include <MinHook.h>
+#include <safetyhook.hpp>
 
-namespace
-{
-    // Exact pattern from the upstream Fusion Fix drift-camera override.
-    // This is the sequence where the camera offset values are zeroed during drift races.
-    // It's a direct analog of the code in the upstream project, but isolated to the drift-camera behavior.
-    constexpr uint8_t kDriftPattern[] =
-    {
-        0xC7, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00,
-        0xC7, 0x84, 0x24, 0x04, 0x01, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00,
-        0xC7, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00,
-        0x8B, 0x4E, 0x2C
-    };
+namespace {
 
-    bool g_forceDriftCamera = true;
+// Exact upstream signature for the three stack-local zeros in CubicCameraMover::Update.
+// This signature is intentionally exact: if the target executable differs, refuse to hook.
+constexpr std::array<std::uint8_t, 36> kDriftCameraSignature{
+    0xC7, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xC7, 0x84, 0x24, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xC7, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x8B, 0x4E, 0x2C
+};
+constexpr std::size_t kHookOffset = 33;
 
-    std::filesystem::path GetGameDirectory()
-    {
-        wchar_t path[MAX_PATH] = {};
-        if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0)
-            return {};
-        return std::filesystem::path(path).parent_path();
+HMODULE g_module = nullptr;
+bool g_forceDriftCamera = true;
+safetyhook::MidHook g_driftCameraHook{};
+
+void Log(const wchar_t* message) {
+    OutputDebugStringW(L"[NFSU2 Drift Camera] ");
+    OutputDebugStringW(message);
+    OutputDebugStringW(L"\n");
+}
+
+std::filesystem::path PluginDirectory() {
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(g_module, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size()) {
+        return {};
+    }
+    path.resize(length);
+    return std::filesystem::path(path).parent_path();
+}
+
+bool ReadEnabledSetting() {
+    const auto configPath = PluginDirectory() / L"NFSU2_DriftCamera.ini";
+    std::ifstream input(configPath);
+    if (!input) {
+        return true; // Default: on, matching the user's requested behavior.
     }
 
-    void LoadConfig()
-    {
-        std::filesystem::path config_path = GetGameDirectory() / L"NFSU2_DriftCamera.ini";
-        std::ifstream in(config_path);
-        if (!in.is_open())
-            return;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#' || line[first] == ';' || line[first] == '[') {
+            continue;
+        }
+        const auto equals = line.find('=', first);
+        if (equals == std::string::npos) {
+            continue;
+        }
 
-        std::string line;
-        while (std::getline(in, line))
-        {
-            auto hash = line.find('#');
-            if (hash != std::string::npos)
-                line = line.substr(0, hash);
+        auto keyBegin = line.find_first_not_of(" \t", first);
+        auto keyEnd = line.find_last_not_of(" \t", equals - 1);
+        auto valueBegin = line.find_first_not_of(" \t", equals + 1);
+        if (keyBegin == std::string::npos || keyEnd == std::string::npos || valueBegin == std::string::npos) {
+            continue;
+        }
 
-            auto eq = line.find('=');
-            if (eq == std::string::npos)
-                continue;
-
-            std::string key = line.substr(0, eq);
-            std::string value = line.substr(eq + 1);
-
-            std::transform(key.begin(), key.end(), key.begin(),
-                [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-
-            if (key == "FORCEDRIFTCAMERA")
-                g_forceDriftCamera = std::stoi(value) != 0;
+        std::string_view key(line.data() + keyBegin, keyEnd - keyBegin + 1);
+        if (key == "ForceDriftCamera") {
+            const std::string_view value(line.data() + valueBegin, line.find_last_not_of(" \t\r\n") - valueBegin + 1);
+            return value == "1" || value == "true" || value == "TRUE" || value == "yes";
         }
     }
+    return true;
+}
 
-    bool MatchPattern(const uint8_t* data, size_t data_size, const uint8_t* pattern, const uint8_t* mask, size_t pattern_size)
-    {
-        for (size_t i = 0; i < pattern_size; ++i)
-        {
-            if (mask[i] != 0 && data[i] != pattern[i])
-                return false;
-        }
-        return true;
+bool IsX86Executable(HMODULE module, const IMAGE_NT_HEADERS32*& ntHeaders) {
+    const auto* base = reinterpret_cast<const std::uint8_t*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+        return false;
     }
 
-    uint8_t* FindPattern(HMODULE module, const uint8_t* pattern, const uint8_t* mask, size_t pattern_size)
-    {
-        if (module == nullptr)
-            return nullptr;
+    ntHeaders = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    return ntHeaders->Signature == IMAGE_NT_SIGNATURE &&
+           ntHeaders->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+           ntHeaders->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+}
 
-        auto* base = reinterpret_cast<uint8_t*>(module);
-        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-            return nullptr;
-
-        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE)
-            return nullptr;
-
-        auto image_size = nt->OptionalHeader.SizeOfImage;
-
-        for (size_t i = 0; i + pattern_size <= image_size; ++i)
-        {
-            if (MatchPattern(base + i, image_size - i, pattern, mask, pattern_size))
-                return base + i;
-        }
+std::uint8_t* FindUniqueSignature(HMODULE module) {
+    const IMAGE_NT_HEADERS32* nt = nullptr;
+    if (!IsX86Executable(module, nt)) {
+        Log(L"speed2.exe is not a valid 32-bit PE image; no hook installed.");
         return nullptr;
     }
 
-    // This is the exact camera-offset clear behavior from the upstream Fusion Fix.
-    // It clears the three floats at the target stack slot that represent the
-    // “camera pull away / toward car” values.
-    void __stdcall DriftCameraOverride()
-    {
-        if (!g_forceDriftCamera)
-            return;
+    const auto* base = reinterpret_cast<const std::uint8_t*>(module);
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    std::uint8_t* match = nullptr;
+    unsigned matchCount = 0;
 
-        __asm {
-            xorps xmm0, xmm0
-            mov eax, esp
-            add eax, 0x100
-            movaps [eax], xmm0
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
+            continue;
         }
-    }
+        const std::size_t sectionSize = section->Misc.VirtualSize != 0
+            ? section->Misc.VirtualSize
+            : section->SizeOfRawData;
+        if (sectionSize < kDriftCameraSignature.size()) {
+            continue;
+        }
 
-    void* g_originalTarget = nullptr;
-    void* g_originalTrampoline = nullptr;
-
-    bool InstallHook(void* target)
-    {
-        if (target == nullptr)
-            return false;
-
-        MH_STATUS status = MH_Initialize();
-        if (status != MH_OK)
-            return false;
-
-        status = MH_CreateHook(target, DriftCameraOverride, &g_originalTrampoline);
-        if (status != MH_OK)
-            return false;
-
-        status = MH_EnableHook(target);
-        return status == MH_OK;
-    }
-}
-
-extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)
-{
-    switch (reason)
-    {
-    case DLL_PROCESS_ATTACH:
-        DisableThreadLibraryCalls(hModule);
-        LoadConfig();
-
-        {
-            HMODULE speed2 = GetModuleHandleW(L"speed2.exe");
-            if (speed2 != nullptr)
-            {
-                std::vector<uint8_t> pattern(std::begin(kDriftPattern), std::end(kDriftPattern));
-                std::vector<uint8_t> mask(pattern.size(), 0xFF);
-
-                // Wildcard the 11-byte immediate values from the pattern.
-                // We keep the opcode bytes and the trailing 0x8B 0x4E 0x2C sequence fixed.
-                for (size_t i = 0; i < pattern.size(); ++i)
-                {
-                    if (i >= 8 && i <= 12) mask[i] = 0x00;
-                    if (i >= 18 && i <= 22) mask[i] = 0x00;
-                    if (i >= 28 && i <= 32) mask[i] = 0x00;
-                }
-
-                uint8_t* target = FindPattern(speed2, pattern.data(), mask.data(), pattern.size());
-                if (target != nullptr)
-                {
-                    // Install a strict mid-function hook on the exact target site.
-                    InstallHook(target);
+        const auto* begin = base + section->VirtualAddress;
+        for (std::size_t offset = 0; offset <= sectionSize - kDriftCameraSignature.size(); ++offset) {
+            if (std::equal(kDriftCameraSignature.begin(), kDriftCameraSignature.end(), begin + offset)) {
+                match = const_cast<std::uint8_t*>(begin + offset);
+                if (++matchCount > 1) {
+                    Log(L"Camera signature matched more than once; refusing to install hook.");
+                    return nullptr;
                 }
             }
         }
-        break;
-
-    case DLL_PROCESS_DETACH:
-        MH_DisableHook(MH_ALL_HOOKS);
-        MH_Uninitialize();
-        break;
     }
 
+    if (matchCount != 1) {
+        Log(L"Expected camera signature was not found exactly once; no hook installed.");
+        return nullptr;
+    }
+    return match;
+}
+
+void DriftCameraMidHook(SafetyHookContext& regs) {
+    if (!g_forceDriftCamera) {
+        return;
+    }
+
+    // At the upstream hook point, esp+0x100 is the three-float camera pullback data.
+    auto* offsets = reinterpret_cast<float*>(regs.esp + 0x100);
+    offsets[0] = 0.0f;
+    offsets[1] = 0.0f;
+    offsets[2] = 0.0f;
+}
+
+DWORD WINAPI InitializeOnWorkerThread(void*) {
+    g_forceDriftCamera = ReadEnabledSetting();
+
+    HMODULE game = GetModuleHandleW(L"speed2.exe");
+    if (game == nullptr) {
+        Log(L"speed2.exe not found; no hook installed.");
+        return 0;
+    }
+
+    auto* signature = FindUniqueSignature(game);
+    if (signature == nullptr) {
+        return 0;
+    }
+
+    // The upstream Fusion Fix installs its MidHook at signature + 33, the instruction
+    // after the three assignments. SafetyHook restores/resumes the displaced instruction stream.
+    const auto result = safetyhook::create_mid(signature + kHookOffset, &DriftCameraMidHook);
+    if (!result) {
+        Log(L"SafetyHook failed to install the mid-hook.");
+        return 0;
+    }
+
+    g_driftCameraHook = std::move(result);
+    Log(g_forceDriftCamera ? L"Drift camera override enabled." : L"Hook installed; override disabled by config.");
+    return 0;
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) void InitializeASI() {
+    // Supports ASI loaders that invoke InitializeASI. DllMain also queues initialization
+    // for loaders that only load the plugin as a normal DLL.
+    HANDLE thread = CreateThread(nullptr, 0, InitializeOnWorkerThread, nullptr, 0, nullptr);
+    if (thread != nullptr) {
+        CloseHandle(thread);
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = module;
+        DisableThreadLibraryCalls(module);
+        HANDLE thread = CreateThread(nullptr, 0, InitializeOnWorkerThread, nullptr, 0, nullptr);
+        if (thread != nullptr) {
+            CloseHandle(thread);
+        }
+    }
     return TRUE;
 }
