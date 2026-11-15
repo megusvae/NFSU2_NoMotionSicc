@@ -27,5 +27,4 @@ Quick start
     [General]
     ForceDriftCamera=1
 
-Build artifact
-    GitHub Actions builds the .asi automatically and publishes it as a workflow artifact.
+GitHub Actions builds the .asi automatically and publishes it as a workflow artifact.
