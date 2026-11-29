@@ -30,8 +30,8 @@ constexpr std::size_t kPullbackHookOffset = 33;
 // ---------------------------------------------------------------------------
 constexpr std::uintptr_t kOffCallLookAt = 0x53B44;   // call eCreateLookAtMatrix
 constexpr std::uintptr_t kOffOrigLookAt = 0x1BA9A0;  // eCreateLookAtMatrix
-constexpr std::uintptr_t kOffCamMode    = 0x48;      // mover + 0x48: 0 = Far, 1 = Close
-constexpr std::uintptr_t kOffLookBehind = 0x51;      // mover + 0x51: look behind flag
+constexpr std::uintptr_t kOffCamMode    = 0x48;      // mover + 0x48: 0 = Far, 1 = Close, 5 = Hood
+constexpr std::uintptr_t kOffPovType    = 0x4C;      // mover + 0x4C: 4 = Hood
 
 struct bVector3 {
     float x, y, z;
@@ -45,6 +45,7 @@ std::once_flag g_initOnce;
 // Config
 bool g_removePullback = true;
 bool g_removeTurnRoll = true;
+bool g_removeDriftRoll = true;
 float g_rollScale = 0.0f; // 0.0 = level horizon (no roll), 1.0 = full vanilla roll
 
 float ReadFloatSetting(const wchar_t* iniPath, const wchar_t* key, const wchar_t* defStr, float defVal) {
@@ -76,11 +77,13 @@ void LoadConfig() {
     if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
         WritePrivateProfileStringW(L"Camera", L"RemovePullback", L"1", iniPath);
         WritePrivateProfileStringW(L"Camera", L"RemoveTurnRoll", L"1", iniPath);
+        WritePrivateProfileStringW(L"Camera", L"RemoveDriftRoll", L"1", iniPath);
         WritePrivateProfileStringW(L"Camera", L"RollScale", L"0.0", iniPath);
     }
 
     g_removePullback = GetPrivateProfileIntW(L"Camera", L"RemovePullback", 1, iniPath) != 0;
     g_removeTurnRoll = GetPrivateProfileIntW(L"Camera", L"RemoveTurnRoll", 1, iniPath) != 0;
+    g_removeDriftRoll = GetPrivateProfileIntW(L"Camera", L"RemoveDriftRoll", 1, iniPath) != 0;
     g_rollScale = ReadFloatSetting(iniPath, L"RollScale", L"0.0", 0.0f);
 }
 
@@ -147,10 +150,24 @@ void NoCameraRollMidHook(SafetyHookContext& regs) {
         return;
     }
 
-    const auto lookBehind = *reinterpret_cast<const std::uint8_t*>(mover + kOffLookBehind);
     const auto camMode = *reinterpret_cast<const std::uint32_t*>(mover + kOffCamMode);
-    if (lookBehind != 0 || (camMode != 0 && camMode != 1)) {
+    const auto povType = *reinterpret_cast<const std::uint32_t*>(mover + kOffPovType);
+
+    // Leave Hood camera untouched
+    if (camMode == 5 || povType == 4) {
         return;
+    }
+
+    const bool isFarOrClose = (camMode == 0 || camMode == 1);
+    if (isFarOrClose) {
+        if (!g_removeTurnRoll) {
+            return;
+        }
+    } else {
+        // Drift ("Super Far") / other chase camera modes
+        if (!g_removeDriftRoll) {
+            return;
+        }
     }
 
     // Stack right before `call eCreateLookAtMatrix(out, from, to, up)`
@@ -192,7 +209,7 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
         }
     }
 
-    if (g_removeTurnRoll) {
+    if (g_removeTurnRoll || g_removeDriftRoll) {
         const auto base = reinterpret_cast<std::uintptr_t>(game);
         const auto* callSite = reinterpret_cast<const std::uint8_t*>(base + kOffCallLookAt);
         if (callSite[0] == 0xE8) {
