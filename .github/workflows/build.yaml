@@ -1,4 +1,4 @@
-name: Build NFSU2 Drift Camera ASI
+name: Build NFSU2 NoMotionSicc
 
 on:
   push:
@@ -21,12 +21,12 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          cmake --build build --config Release --target NFSU2_DriftCamera_ASI
+          cmake --build build --config Release --target NFSU2_NoMotionSicc_ASI
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NFSU2_DriftCamera_ASI
+          name: NFSU2_NoMotionSicc_ASI
           path: |
-            build/Release/NFSU2_DriftCamera.asi
-            build/Release/NFSU2_DriftCamera.pdb
+            build/Release/NFSU2NoMotionSicc.asi
+            build/Release/NFSU2NoMotionSicc.pdb
