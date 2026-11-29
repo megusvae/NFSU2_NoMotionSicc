@@ -15,9 +15,9 @@
 namespace {
 
 // ---------------------------------------------------------------------------
-// Pullback signature (from FusionFix DriftCamera)
+// Pullback signature (from FusionFix)
 // ---------------------------------------------------------------------------
-constexpr std::array<std::uint8_t, 36> kDriftCameraSignature{
+constexpr std::array<std::uint8_t, 36> kNoMotionSiccSignature{
     0xC7, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xC7, 0x84, 0x24, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xC7, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -119,13 +119,13 @@ std::uint8_t* FindUniqueSignature(HMODULE module) {
         const std::size_t sectionSize = section->Misc.VirtualSize != 0
             ? section->Misc.VirtualSize
             : section->SizeOfRawData;
-        if (sectionSize < kDriftCameraSignature.size()) {
+        if (sectionSize < kNoMotionSiccSignature.size()) {
             continue;
         }
 
         const auto* begin = base + section->VirtualAddress;
-        for (std::size_t offset = 0; offset <= sectionSize - kDriftCameraSignature.size(); ++offset) {
-            if (std::equal(kDriftCameraSignature.begin(), kDriftCameraSignature.end(), begin + offset)) {
+        for (std::size_t offset = 0; offset <= sectionSize - kNoMotionSiccSignature.size(); ++offset) {
+            if (std::equal(kNoMotionSiccSignature.begin(), kNoMotionSiccSignature.end(), begin + offset)) {
                 match = const_cast<std::uint8_t*>(begin + offset);
                 if (++matchCount > 1) {
                     return nullptr;
