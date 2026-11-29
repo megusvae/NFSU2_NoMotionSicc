@@ -27,8 +27,9 @@ constexpr std::size_t kPullbackHookOffset = 33;
 // ---------------------------------------------------------------------------
 // Chase camera roll offsets (US v1.2 SPEED2.EXE, relative to module base)
 // ---------------------------------------------------------------------------
-constexpr std::uintptr_t kOffCallLookAt = 0x53B44;   // call eCreateLookAtMatrix
 constexpr std::uintptr_t kOffOrigLookAt = 0x1BA9A0;  // eCreateLookAtMatrix
+constexpr std::uintptr_t kOffPlayerPtr  = 0x4900AC;  // 0x8900AC: Player*
+constexpr std::uintptr_t kOffActiveCam  = 0x238;     // Player + 0x238: active mover*
 constexpr std::uintptr_t kOffCamMode    = 0x48;      // mover + 0x48: 0 = Far, 1 = Close, 5 = Hood
 constexpr std::uintptr_t kOffPovType    = 0x4C;      // mover + 0x4C: 4 = Hood
 
@@ -37,6 +38,7 @@ struct bVector3 {
 };
 
 HMODULE g_module = nullptr;
+std::uintptr_t g_gameBase = 0;
 safetyhook::MidHook g_driftCameraHook{};
 safetyhook::MidHook g_noRollHook{};
 std::once_flag g_initOnce;
@@ -143,7 +145,16 @@ void DriftCameraMidHook(SafetyHookContext& regs) {
 }
 
 void NoCameraRollMidHook(SafetyHookContext& regs) {
-    const auto mover = static_cast<std::uintptr_t>(regs.esi);
+    if (g_gameBase == 0) {
+        return;
+    }
+
+    const auto player = *reinterpret_cast<const std::uintptr_t*>(g_gameBase + kOffPlayerPtr);
+    if (player == 0) {
+        return;
+    }
+
+    const auto mover = *reinterpret_cast<const std::uintptr_t*>(player + kOffActiveCam);
     if (mover == 0) {
         return;
     }
@@ -168,10 +179,11 @@ void NoCameraRollMidHook(SafetyHookContext& regs) {
         }
     }
 
-    // Stack right before `call eCreateLookAtMatrix(out, from, to, up)`
+    // Stack at entry to eCreateLookAtMatrix(out, from, to, up):
+    // [esp+0]=ret, [esp+4]=out, [esp+8]=from, [esp+12]=to, [esp+16]=up
     const auto* stack = reinterpret_cast<const std::uintptr_t*>(regs.esp);
-    auto* up = reinterpret_cast<bVector3*>(stack[3]);
-    if (up == nullptr) {
+    auto* up = reinterpret_cast<bVector3*>(stack[4]);
+    if (up == nullptr || up->z < 0.7f) {
         return;
     }
 
@@ -187,6 +199,7 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
     if (game == nullptr) {
         return 0;
     }
+    g_gameBase = reinterpret_cast<std::uintptr_t>(game);
 
     if (g_removePullback) {
         if (auto* signature = FindUniqueSignature(game)) {
@@ -197,16 +210,8 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
     }
 
     if (g_removeTurnRoll || g_removeDriftRoll) {
-        const auto base = reinterpret_cast<std::uintptr_t>(game);
-        const auto* callSite = reinterpret_cast<const std::uint8_t*>(base + kOffCallLookAt);
-        if (callSite[0] == 0xE8) {
-            const auto rel = *reinterpret_cast<const std::int32_t*>(callSite + 1);
-            const auto target = (base + kOffCallLookAt + 5) + static_cast<std::uintptr_t>(rel);
-            if (target == base + kOffOrigLookAt) {
-                if (auto hookResult = safetyhook::create_mid(reinterpret_cast<void*>(base + kOffCallLookAt), &NoCameraRollMidHook)) {
-                    g_noRollHook = std::move(hookResult);
-                }
-            }
+        if (auto hookResult = safetyhook::create_mid(reinterpret_cast<void*>(g_gameBase + kOffOrigLookAt), &NoCameraRollMidHook)) {
+            g_noRollHook = std::move(hookResult);
         }
     }
 
