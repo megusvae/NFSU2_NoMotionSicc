@@ -1,7 +1,7 @@
 # NoMotionSicc for NFS Underground 2
 **WARNING: THIS MOD WAS CODED BY AN AI. I DO NOT HAVE CODING KNOWLEDGE.**
 
-**NoMotionSicc** is an ASI mod that changes some things about NFSU2's camera:
+**NoMotionSicc** is an ASI mod that changes some things about NFSU2's Close, Far and Drift cameras:
 * disables pullback on acceleration/braking
 * disables the camera rolling when turning (like in U1)
 
