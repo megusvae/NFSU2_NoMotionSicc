@@ -26,14 +26,12 @@ constexpr std::array<std::uint8_t, 36> kDriftCameraSignature{
 constexpr std::size_t kPullbackHookOffset = 33;
 
 // ---------------------------------------------------------------------------
-// Turn-sway offsets (US v1.2 SPEED2.EXE, relative to module base)
+// Chase camera roll offsets (US v1.2 SPEED2.EXE, relative to module base)
 // ---------------------------------------------------------------------------
 constexpr std::uintptr_t kOffCallLookAt = 0x53B44;   // call eCreateLookAtMatrix
 constexpr std::uintptr_t kOffOrigLookAt = 0x1BA9A0;  // eCreateLookAtMatrix
-constexpr std::uintptr_t kOffCar        = 0x2C;      // mover + 0x2C: car*
 constexpr std::uintptr_t kOffCamMode    = 0x48;      // mover + 0x48: 0 = Far, 1 = Close
 constexpr std::uintptr_t kOffLookBehind = 0x51;      // mover + 0x51: look behind flag
-constexpr std::uintptr_t kOffCarForward = 0x90;      // car + 0x90: forward vector (xyz)
 
 struct bVector3 {
     float x, y, z;
@@ -41,13 +39,24 @@ struct bVector3 {
 
 HMODULE g_module = nullptr;
 safetyhook::MidHook g_driftCameraHook{};
-safetyhook::MidHook g_noSwayHook{};
+safetyhook::MidHook g_noRollHook{};
 std::once_flag g_initOnce;
 
 // Config
 bool g_removePullback = true;
-bool g_removeTurnSway = true;
-float g_swayScale = 0.0f; // 0.0 = no sway, 1.0 = full vanilla sway
+bool g_removeTurnRoll = true;
+float g_rollScale = 0.0f; // 0.0 = level horizon (no roll), 1.0 = full vanilla roll
+
+float ReadFloatSetting(const wchar_t* iniPath, const wchar_t* key, const wchar_t* defStr, float defVal) {
+    wchar_t buf[64]{};
+    GetPrivateProfileStringW(L"Camera", key, defStr, buf, 64, iniPath);
+    wchar_t* endPtr = nullptr;
+    const float parsed = std::wcstof(buf, &endPtr);
+    if (endPtr != buf && std::isfinite(parsed)) {
+        return std::clamp(parsed, 0.0f, 1.0f);
+    }
+    return defVal;
+}
 
 void LoadConfig() {
     wchar_t iniPath[MAX_PATH]{};
@@ -56,7 +65,6 @@ void LoadConfig() {
         return;
     }
 
-    // Replace .asi / .dll extension with .ini
     wchar_t* lastDot = std::wcsrchr(iniPath, L'.');
     wchar_t* lastSlash = std::wcsrchr(iniPath, L'\\');
     if (lastDot != nullptr && (lastSlash == nullptr || lastDot > lastSlash)) {
@@ -65,25 +73,15 @@ void LoadConfig() {
         std::wcscat(iniPath, L".ini");
     }
 
-    // Create default INI if it does not exist yet
     if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
         WritePrivateProfileStringW(L"Camera", L"RemovePullback", L"1", iniPath);
-        WritePrivateProfileStringW(L"Camera", L"RemoveTurnSway", L"1", iniPath);
-        WritePrivateProfileStringW(L"Camera", L"SwayScale", L"0.0", iniPath);
+        WritePrivateProfileStringW(L"Camera", L"RemoveTurnRoll", L"1", iniPath);
+        WritePrivateProfileStringW(L"Camera", L"RollScale", L"0.0", iniPath);
     }
 
     g_removePullback = GetPrivateProfileIntW(L"Camera", L"RemovePullback", 1, iniPath) != 0;
-    g_removeTurnSway = GetPrivateProfileIntW(L"Camera", L"RemoveTurnSway", 1, iniPath) != 0;
-
-    wchar_t swayBuf[64]{};
-    GetPrivateProfileStringW(L"Camera", L"SwayScale", L"0.0", swayBuf, 64, iniPath);
-    wchar_t* endPtr = nullptr;
-    const float parsed = std::wcstof(swayBuf, &endPtr);
-    if (endPtr != swayBuf && std::isfinite(parsed)) {
-        g_swayScale = std::clamp(parsed, 0.0f, 1.0f);
-    } else {
-        g_swayScale = 0.0f;
-    }
+    g_removeTurnRoll = GetPrivateProfileIntW(L"Camera", L"RemoveTurnRoll", 1, iniPath) != 0;
+    g_rollScale = ReadFloatSetting(iniPath, L"RollScale", L"0.0", 0.0f);
 }
 
 bool IsX86Executable(HMODULE module, const IMAGE_NT_HEADERS32*& ntHeaders) {
@@ -143,7 +141,7 @@ void DriftCameraMidHook(SafetyHookContext& regs) {
     offsets[2] = 0.0f;
 }
 
-void NoCameraSwayMidHook(SafetyHookContext& regs) {
+void NoCameraRollMidHook(SafetyHookContext& regs) {
     const auto mover = static_cast<std::uintptr_t>(regs.esi);
     if (mover == 0) {
         return;
@@ -155,37 +153,27 @@ void NoCameraSwayMidHook(SafetyHookContext& regs) {
         return;
     }
 
-    const auto car = *reinterpret_cast<const std::uintptr_t*>(mover + kOffCar);
-    if (car == 0) {
-        return;
-    }
-
+    // Stack right before `call eCreateLookAtMatrix(out, from, to, up)`
     const auto* stack = reinterpret_cast<const std::uintptr_t*>(regs.esp);
-    auto* from = reinterpret_cast<bVector3*>(stack[1]);
-    const auto* to = reinterpret_cast<const bVector3*>(stack[2]);
-    if (from == nullptr || to == nullptr) {
+    auto* up = reinterpret_cast<bVector3*>(stack[3]);
+    if (up == nullptr) {
         return;
     }
 
-    const auto* fwd = reinterpret_cast<const float*>(car + kOffCarForward);
-    if (std::hypot(fwd[0], fwd[1]) < 1.0e-4f) {
-        return;
+    up->x *= g_rollScale;
+    up->y *= g_rollScale;
+    up->z = 1.0f + (up->z - 1.0f) * g_rollScale;
+
+    const float len = std::sqrt(up->x * up->x + up->y * up->y + up->z * up->z);
+    if (len > 1.0e-6f) {
+        up->x /= len;
+        up->y /= len;
+        up->z /= len;
+    } else {
+        up->x = 0.0f;
+        up->y = 0.0f;
+        up->z = 1.0f;
     }
-
-    const float dx = to->x - from->x;
-    const float dy = to->y - from->y;
-    const float horizDist = std::hypot(dx, dy);
-    if (horizDist < 1.0e-3f) {
-        return;
-    }
-
-    const float carYaw = std::atan2(fwd[1], fwd[0]);
-    const float camYaw = std::atan2(dy, dx);
-    const float diff = std::atan2(std::sin(camYaw - carYaw), std::cos(camYaw - carYaw));
-    const float newYaw = carYaw + diff * g_swayScale;
-
-    from->x = to->x - std::cos(newYaw) * horizDist;
-    from->y = to->y - std::sin(newYaw) * horizDist;
 }
 
 DWORD WINAPI InitializeOnWorkerThread(void*) {
@@ -204,15 +192,15 @@ DWORD WINAPI InitializeOnWorkerThread(void*) {
         }
     }
 
-    if (g_removeTurnSway) {
+    if (g_removeTurnRoll) {
         const auto base = reinterpret_cast<std::uintptr_t>(game);
         const auto* callSite = reinterpret_cast<const std::uint8_t*>(base + kOffCallLookAt);
         if (callSite[0] == 0xE8) {
             const auto rel = *reinterpret_cast<const std::int32_t*>(callSite + 1);
             const auto target = (base + kOffCallLookAt + 5) + static_cast<std::uintptr_t>(rel);
             if (target == base + kOffOrigLookAt) {
-                if (auto hookResult = safetyhook::create_mid(reinterpret_cast<void*>(base + kOffCallLookAt), &NoCameraSwayMidHook)) {
-                    g_noSwayHook = std::move(hookResult);
+                if (auto hookResult = safetyhook::create_mid(reinterpret_cast<void*>(base + kOffCallLookAt), &NoCameraRollMidHook)) {
+                    g_noRollHook = std::move(hookResult);
                 }
             }
         }
@@ -245,7 +233,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 
     if (reason == DLL_PROCESS_DETACH) {
         g_driftCameraHook = {};
-        g_noSwayHook = {};
+        g_noRollHook = {};
     }
 
     return TRUE;
