@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(NFSU2_DriftCamera_ASI LANGUAGES C CXX)
+project(NFSU2_NoMotionSicc_ASI LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,17 +20,17 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(safetyhook)
 
-add_library(NFSU2_DriftCamera_ASI SHARED src/DriftCameraASI.cpp)
-target_link_libraries(NFSU2_DriftCamera_ASI PRIVATE safetyhook::safetyhook)
-target_compile_definitions(NFSU2_DriftCamera_ASI PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(NFSU2_DriftCamera_ASI PRIVATE /W4 /permissive-)
+add_library(NFSU2_NoMotionSicc_ASI SHARED src/NFSU2_NoMotionSicc.cpp)
+target_link_libraries(NFSU2_NoMotionSicc_ASI PRIVATE safetyhook::safetyhook)
+target_compile_definitions(NFSU2_NoMotionSicc_ASI PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(NFSU2_NoMotionSicc_ASI PRIVATE /W4 /permissive-)
 
-set_target_properties(NFSU2_DriftCamera_ASI PROPERTIES
+set_target_properties(NFSU2_NoMotionSicc_ASI PROPERTIES
     PREFIX ""
-    OUTPUT_NAME "NFSU2_DriftCamera"
+    OUTPUT_NAME "NFSU2NoMotionSicc"
     SUFFIX ".asi"
 )
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(FATAL_ERROR "NFSU2_DriftCamera_ASI must be built for 32-bit x86. Configure with -A Win32.")
+    message(FATAL_ERROR "NFSU2NoMotionSicc.asi must be built for 32-bit x86. Configure with -A Win32.")
 endif()
