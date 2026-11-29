@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
@@ -15,9 +14,9 @@
 namespace {
 
 // ---------------------------------------------------------------------------
-// Pullback signature (from FusionFix)
+// Pullback signature (from FusionFix DriftCamera)
 // ---------------------------------------------------------------------------
-constexpr std::array<std::uint8_t, 36> kNoMotionSiccSignature{
+constexpr std::array<std::uint8_t, 36> kDriftCameraSignature{
     0xC7, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xC7, 0x84, 0x24, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xC7, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -43,20 +42,23 @@ safetyhook::MidHook g_noRollHook{};
 std::once_flag g_initOnce;
 
 // Config
-bool g_removePullback = true;
+bool g_removePullback = false;
 bool g_removeTurnRoll = true;
 bool g_removeDriftRoll = true;
-float g_rollScale = 0.0f; // 0.0 = level horizon (no roll), 1.0 = full vanilla roll
 
-float ReadFloatSetting(const wchar_t* iniPath, const wchar_t* key, const wchar_t* defStr, float defVal) {
-    wchar_t buf[64]{};
-    GetPrivateProfileStringW(L"Camera", key, defStr, buf, 64, iniPath);
-    wchar_t* endPtr = nullptr;
-    const float parsed = std::wcstof(buf, &endPtr);
-    if (endPtr != buf && std::isfinite(parsed)) {
-        return std::clamp(parsed, 0.0f, 1.0f);
+void WriteDefaultIni(const wchar_t* iniPath) {
+    static constexpr char kDefaultIni[] =
+        "[Camera]\r\n"
+        "RemovePullback=0  // Remove acceleration/braking pullback/push. 0 = Vanilla (Default), 1 = Removed\r\n"
+        "RemoveTurnRoll=1  // Remove camera roll on turns. Affects Close and Far cameras. 0 = Vanilla, 1 = Removed (Default)\r\n"
+        "RemoveDriftRoll=1 // Also remove camera roll for Drift/Super Far camera. 0 = Vanilla, 1 = Removed (Default)\r\n";
+
+    HANDLE file = CreateFileW(iniPath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(file, kDefaultIni, static_cast<DWORD>(sizeof(kDefaultIni) - 1), &written, nullptr);
+        CloseHandle(file);
     }
-    return defVal;
 }
 
 void LoadConfig() {
@@ -75,16 +77,12 @@ void LoadConfig() {
     }
 
     if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
-        WritePrivateProfileStringW(L"Camera", L"RemovePullback", L"1", iniPath);
-        WritePrivateProfileStringW(L"Camera", L"RemoveTurnRoll", L"1", iniPath);
-        WritePrivateProfileStringW(L"Camera", L"RemoveDriftRoll", L"1", iniPath);
-        WritePrivateProfileStringW(L"Camera", L"RollScale", L"0.0", iniPath);
+        WriteDefaultIni(iniPath);
     }
 
-    g_removePullback = GetPrivateProfileIntW(L"Camera", L"RemovePullback", 1, iniPath) != 0;
+    g_removePullback = GetPrivateProfileIntW(L"Camera", L"RemovePullback", 0, iniPath) != 0;
     g_removeTurnRoll = GetPrivateProfileIntW(L"Camera", L"RemoveTurnRoll", 1, iniPath) != 0;
     g_removeDriftRoll = GetPrivateProfileIntW(L"Camera", L"RemoveDriftRoll", 1, iniPath) != 0;
-    g_rollScale = ReadFloatSetting(iniPath, L"RollScale", L"0.0", 0.0f);
 }
 
 bool IsX86Executable(HMODULE module, const IMAGE_NT_HEADERS32*& ntHeaders) {
@@ -119,13 +117,13 @@ std::uint8_t* FindUniqueSignature(HMODULE module) {
         const std::size_t sectionSize = section->Misc.VirtualSize != 0
             ? section->Misc.VirtualSize
             : section->SizeOfRawData;
-        if (sectionSize < kNoMotionSiccSignature.size()) {
+        if (sectionSize < kDriftCameraSignature.size()) {
             continue;
         }
 
         const auto* begin = base + section->VirtualAddress;
-        for (std::size_t offset = 0; offset <= sectionSize - kNoMotionSiccSignature.size(); ++offset) {
-            if (std::equal(kNoMotionSiccSignature.begin(), kNoMotionSiccSignature.end(), begin + offset)) {
+        for (std::size_t offset = 0; offset <= sectionSize - kDriftCameraSignature.size(); ++offset) {
+            if (std::equal(kDriftCameraSignature.begin(), kDriftCameraSignature.end(), begin + offset)) {
                 match = const_cast<std::uint8_t*>(begin + offset);
                 if (++matchCount > 1) {
                     return nullptr;
@@ -177,20 +175,9 @@ void NoCameraRollMidHook(SafetyHookContext& regs) {
         return;
     }
 
-    up->x *= g_rollScale;
-    up->y *= g_rollScale;
-    up->z = 1.0f + (up->z - 1.0f) * g_rollScale;
-
-    const float len = std::sqrt(up->x * up->x + up->y * up->y + up->z * up->z);
-    if (len > 1.0e-6f) {
-        up->x /= len;
-        up->y /= len;
-        up->z /= len;
-    } else {
-        up->x = 0.0f;
-        up->y = 0.0f;
-        up->z = 1.0f;
-    }
+    up->x = 0.0f;
+    up->y = 0.0f;
+    up->z = 1.0f;
 }
 
 DWORD WINAPI InitializeOnWorkerThread(void*) {
