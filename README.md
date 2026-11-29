@@ -8,3 +8,6 @@ NoMotionSicc is an ASI mod that changes some things about NFSU2's camera:
 
 Every function is configurable in the INI.
 The default configuration only disables the camera roll.
+
+Resources used:
+* list stuff here
